@@ -1,5 +1,5 @@
-# Phase 1 stack: 3 Go services + Postgres. Redis and RabbitMQ are
-# included now so Phase 2 (caching + events) needs no infra changes.
+# Full stack: 6 Go services + Postgres + Redis + RabbitMQ (+ frontend
+# in Phase 3). One command: docker compose up --build
 services:
   postgres:
     image: postgres:16-alpine
@@ -42,20 +42,26 @@ services:
       retries: 10
 
   user-service:
-    build:
+    build: &build
       context: .
       args:
         SERVICE: user-service
     environment: &service-env
       DATABASE_URL: postgres://oms:oms@postgres:5432/oms?sslmode=disable
       # Dev-only default; set a real secret outside local development.
-      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me}
+      JWT_SECRET: dev-only-secret-change-me
+      RABBITMQ_URL: amqp://oms:oms@rabbitmq:5672/
+      REDIS_URL: redis://redis:6379/0
     ports:
       - "8081:8081"
-    depends_on:
+    depends_on: &infra-deps
       postgres:
         condition: service_healthy
-    healthcheck:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck: &healthcheck
       test: ["CMD", "wget", "-qO-", "http://localhost:8081/healthz"]
       interval: 10s
       timeout: 3s
@@ -69,9 +75,7 @@ services:
     environment: *service-env
     ports:
       - "8082:8082"
-    depends_on:
-      postgres:
-        condition: service_healthy
+    depends_on: *infra-deps
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8082/healthz"]
       interval: 10s
@@ -86,11 +90,59 @@ services:
     environment: *service-env
     ports:
       - "8083:8083"
-    depends_on:
-      postgres:
-        condition: service_healthy
+    depends_on: *infra-deps
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8083/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Phase 2 saga consumers (health/metrics ports only, no business API)
+  inventory-service:
+    build:
+      context: .
+      args:
+        SERVICE: inventory-service
+    environment: *service-env
+    ports:
+      - "8084:8084"
+    depends_on: *infra-deps
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8084/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  payment-service:
+    build:
+      context: .
+      args:
+        SERVICE: payment-service
+    environment:
+      <<: *service-env
+      # Simulated gateway declines above this (cents). Lower to demo
+      # the payment.failed -> cancel + stock-release compensation.
+      PAYMENT_LIMIT_CENTS: "10000000"
+    ports:
+      - "8085:8085"
+    depends_on: *infra-deps
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8085/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  notification-service:
+    build:
+      context: .
+      args:
+        SERVICE: notification-service
+    environment: *service-env
+    ports:
+      - "8086:8086"
+    depends_on: *infra-deps
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8086/healthz"]
       interval: 10s
       timeout: 3s
       retries: 5
