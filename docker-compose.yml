@@ -1,5 +1,6 @@
-# Full stack: 6 Go services + Postgres + Redis + RabbitMQ (+ frontend
-# in Phase 3). One command: docker compose up --build
+# Full stack: React frontend + 6 Go services + Postgres + Redis +
+# RabbitMQ. One command: docker compose up --build
+# Then open http://localhost:3000
 services:
   postgres:
     image: postgres:16-alpine
@@ -146,6 +147,21 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Browser-side API addresses (your machine's localhost ports).
+        VITE_USER_API: http://localhost:8081
+        VITE_PRODUCT_API: http://localhost:8082
+        VITE_ORDER_API: http://localhost:8083
+    ports:
+      - "3000:3000"
+    depends_on:
+      - user-service
+      - product-service
+      - order-service
 
 volumes:
   pgdata:
