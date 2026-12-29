@@ -1,0 +1,15 @@
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "db/migrations"
+    queries: "db/queries"
+    gen:
+      go:
+        package: "db"
+        out: "internal/db"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+# NOTE: internal/db/*.sql.go is currently hand-written in SQLC style
+# because the sqlc binary was unavailable during Phase 1. Install sqlc
+# (https://docs.sqlc.dev/en/latest/overview/install.html) and run
+# `make sqlc` to regenerate from db/queries/*.sql.
