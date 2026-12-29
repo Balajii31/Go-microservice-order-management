@@ -11,6 +11,7 @@ import (
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/auth"
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/db"
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/httpx"
+	"github.com/Balajii31/event-driven-ecommerce-oms/internal/ratelimit"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -19,8 +20,10 @@ import (
 // Register mounts user-service routes.
 func Register(r chi.Router, deps app.Deps) {
 	h := &handler{deps: deps}
-	r.Post("/register", h.register)
-	r.Post("/login", h.login)
+	// Strict per-IP limit on credential endpoints (brute-force defence).
+	authLimiter := ratelimit.New(deps.Config.AuthRateLimitRPS, deps.Config.AuthRateLimitBurst)
+	r.With(authLimiter.Middleware).Post("/register", h.register)
+	r.With(authLimiter.Middleware).Post("/login", h.login)
 	r.Group(func(r chi.Router) {
 		r.Use(auth.Middleware(deps.Config.JWTSecret))
 		r.Get("/me", h.me)
