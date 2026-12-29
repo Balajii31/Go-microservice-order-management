@@ -1,4 +1,4 @@
-.PHONY: build test vet fmt run-user run-product run-order up down logs migrate sqlc
+.PHONY: build test vet fmt run-user run-product run-order run-inventory run-payment run-notification up down logs migrate sqlc
 
 build:
 	go build ./...
@@ -20,6 +20,15 @@ run-product:
 
 run-order:
 	go run ./cmd/order-service
+
+run-inventory:
+	go run ./cmd/inventory-service
+
+run-payment:
+	go run ./cmd/payment-service
+
+run-notification:
+	go run ./cmd/notification-service
 
 up:
 	docker compose up --build -d
