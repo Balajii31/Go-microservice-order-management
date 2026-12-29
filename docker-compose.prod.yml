@@ -1,0 +1,137 @@
+# Production-ish Compose for a single EC2 host (see
+# docs/aws-deployment.md). Differences from docker-compose.yml:
+#   - DB/Redis/RabbitMQ publish NO host ports (internal network only)
+#   - nginx reverse proxy is the only public entry (80)
+#   - restart: unless-stopped everywhere
+#   - secrets come from .env (never commit a real .env)
+# Usage: docker compose -f docker-compose.prod.yml up --build -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-oms}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-oms}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-oms} -d ${POSTGRES_DB:-oms}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-oms}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  user-service:
+    build: &build
+      context: .
+      args:
+        SERVICE: user-service
+    restart: unless-stopped
+    environment: &service-env
+      DATABASE_URL: postgres://${POSTGRES_USER:-oms}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-oms}?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-oms}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
+      REDIS_URL: redis://redis:6379/0
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+    depends_on: &infra-deps
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  product-service:
+    build:
+      context: .
+      args:
+        SERVICE: product-service
+    restart: unless-stopped
+    environment: *service-env
+    depends_on: *infra-deps
+
+  order-service:
+    build:
+      context: .
+      args:
+        SERVICE: order-service
+    restart: unless-stopped
+    environment: *service-env
+    depends_on: *infra-deps
+
+  inventory-service:
+    build:
+      context: .
+      args:
+        SERVICE: inventory-service
+    restart: unless-stopped
+    environment: *service-env
+    depends_on: *infra-deps
+
+  payment-service:
+    build:
+      context: .
+      args:
+        SERVICE: payment-service
+    restart: unless-stopped
+    environment:
+      <<: *service-env
+      PAYMENT_LIMIT_CENTS: ${PAYMENT_LIMIT_CENTS:-10000000}
+    depends_on: *infra-deps
+
+  notification-service:
+    build:
+      context: .
+      args:
+        SERVICE: notification-service
+    restart: unless-stopped
+    environment: *service-env
+    depends_on: *infra-deps
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Public API URLs behind the nginx proxy (same origin paths).
+        VITE_USER_API: ${PUBLIC_ORIGIN:-http://localhost}/api/users
+        VITE_PRODUCT_API: ${PUBLIC_ORIGIN:-http://localhost}/api/products
+        VITE_ORDER_API: ${PUBLIC_ORIGIN:-http://localhost}/api/orders
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      # - "443:443"  # enable with certbot volumes, see docs
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - frontend
+      - user-service
+      - product-service
+      - order-service
+
+volumes:
+  pgdata:
