@@ -1,16 +1,20 @@
 // Package productapi implements the product service HTTP handlers:
-// public catalogue reads, admin-only writes, categories, pagination.
-// Redis caching of the product list arrives in Phase 2.
+// public catalogue reads (Redis cache-aside, Phase 2), admin-only
+// writes with cache invalidation, categories, pagination, and
+// per-IP rate limiting on public endpoints.
 package productapi
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/app"
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/auth"
+	"github.com/Balajii31/event-driven-ecommerce-oms/internal/cache"
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/db"
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/httpx"
+	"github.com/Balajii31/event-driven-ecommerce-oms/internal/ratelimit"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -20,11 +24,15 @@ import (
 // Register mounts product-service routes.
 func Register(r chi.Router, deps app.Deps) {
 	h := &handler{deps: deps}
+	limiter := ratelimit.New(deps.Config.RateLimitRPS, deps.Config.RateLimitBurst)
 
-	// Public catalogue.
-	r.Get("/products", h.listProducts)
-	r.Get("/products/{id}", h.getProduct)
-	r.Get("/categories", h.listCategories)
+	// Public catalogue (rate-limited, Redis-cached).
+	r.Group(func(r chi.Router) {
+		r.Use(limiter.Middleware)
+		r.Get("/products", h.listProducts)
+		r.Get("/products/{id}", h.getProduct)
+		r.Get("/categories", h.listCategories)
+	})
 
 	// Admin-only writes.
 	r.Group(func(r chi.Router) {
@@ -53,6 +61,14 @@ func (req productRequest) valid() bool {
 
 func (h *handler) listProducts(w http.ResponseWriter, r *http.Request) {
 	page, limit := httpx.Pagination(r)
+	// Cache-aside: serve the page from Redis when present.
+	key := cache.ProductListKey(page, limit)
+	if body, ok := h.deps.Cache.GetJSON(r.Context(), key); ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Cache", "HIT")
+		_, _ = w.Write(body)
+		return
+	}
 	products, err := h.deps.Queries.ListProducts(r.Context(), limit, (page-1)*limit)
 	if err != nil {
 		h.fail(w, "list products", err)
@@ -66,9 +82,12 @@ func (h *handler) listProducts(w http.ResponseWriter, r *http.Request) {
 	if products == nil {
 		products = []db.Product{}
 	}
-	httpx.JSON(w, http.StatusOK, httpx.Page[db.Product]{
+	resp := httpx.Page[db.Product]{
 		Data: products, Page: page, Limit: limit, Total: total,
-	})
+	}
+	h.deps.Cache.SetJSON(r.Context(), key, resp)
+	w.Header().Set("X-Cache", "MISS")
+	httpx.JSON(w, http.StatusOK, resp)
 }
 
 func (h *handler) getProduct(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +95,17 @@ func (h *handler) getProduct(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.Error(w, http.StatusBadRequest, "invalid product id")
 		return
+	}
+	key := cache.ProductKey(id)
+	if body, ok := h.deps.Cache.GetJSON(r.Context(), key); ok {
+		// Validate it still parses before serving (defence in depth).
+		var cached db.Product
+		if json.Unmarshal(body, &cached) == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Cache", "HIT")
+			_, _ = w.Write(body)
+			return
+		}
 	}
 	product, err := h.deps.Queries.GetProduct(r.Context(), id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -86,6 +116,8 @@ func (h *handler) getProduct(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, "get product", err)
 		return
 	}
+	h.deps.Cache.SetJSON(r.Context(), key, product)
+	w.Header().Set("X-Cache", "MISS")
 	httpx.JSON(w, http.StatusOK, product)
 }
 
@@ -102,6 +134,7 @@ func (h *handler) createProduct(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, "create product", err)
 		return
 	}
+	h.deps.Cache.InvalidateProductLists(r.Context())
 	httpx.JSON(w, http.StatusCreated, product)
 }
 
@@ -127,6 +160,7 @@ func (h *handler) updateProduct(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, "update product", err)
 		return
 	}
+	h.deps.Cache.InvalidateProduct(r.Context(), id)
 	httpx.JSON(w, http.StatusOK, product)
 }
 
@@ -152,6 +186,7 @@ func (h *handler) deleteProduct(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusNotFound, "product not found")
 		return
 	}
+	h.deps.Cache.InvalidateProduct(r.Context(), id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
