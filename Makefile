@@ -1,4 +1,4 @@
-.PHONY: build test vet fmt run-user run-product run-order run-inventory run-payment run-notification up down logs migrate sqlc
+.PHONY: build test vet fmt run-user run-product run-order run-inventory run-payment run-notification frontend frontend-build up down logs migrate sqlc
 
 build:
 	go build ./...
@@ -50,3 +50,9 @@ migrate:
 # Regenerate internal/db from db/queries/*.sql (requires sqlc installed).
 sqlc:
 	sqlc generate
+
+frontend:
+	cd frontend && npm install && npm run dev
+
+frontend-build:
+	cd frontend && npm install && npm run build
