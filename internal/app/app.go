@@ -65,6 +65,7 @@ func Run(serviceName, defaultPort string,
 
 	r := chi.NewRouter()
 	r.Use(logging.Middleware(deps.Logger))
+	r.Use(corsMiddleware)
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			requestCount.Add(1)
@@ -92,6 +93,7 @@ func RunConsumer(serviceName, defaultPort string, setup SetupFunc) {
 	}
 	r := chi.NewRouter()
 	r.Use(logging.Middleware(deps.Logger))
+	r.Use(corsMiddleware)
 	mountOps(r, deps)
 	serve(deps, r, cancel)
 }
@@ -213,4 +215,26 @@ func serve(deps Deps, handler http.Handler, cancel context.CancelFunc) {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+// corsMiddleware allows the React frontend (different origin) to call
+// the APIs. Dev default is permissive; set CORS_ORIGIN to the real
+// frontend origin in production (see docs/aws-deployment.md).
+func corsMiddleware(next http.Handler) http.Handler {
+	origin := os.Getenv("CORS_ORIGIN")
+	if origin == "" {
+		origin = "*"
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Methods",
+			"GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers",
+			"Authorization, Content-Type, Idempotency-Key")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
