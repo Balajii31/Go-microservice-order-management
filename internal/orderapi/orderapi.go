@@ -1,11 +1,13 @@
 // Package orderapi implements the order service HTTP handlers.
 //
-// Phase 1 simplification (deliberate, documented): all services share one
-// PostgreSQL database, so order creation validates stock and decrements
-// it in a single DB transaction with row locks. In Phase 2 this becomes
-// event-driven: order-service publishes order.created to RabbitMQ and
-// inventory/payment/notification services react asynchronously, with the
-// order moving pending -> confirmed only after payment succeeds.
+// Phase 2: order creation writes the order (pending), its items, the
+// idempotency key AND an order.created event to the transactional
+// outbox in ONE DB transaction. The outbox relay publishes to
+// RabbitMQ; inventory reserves stock, payment charges, and this
+// service's consumer confirms/cancels the order from saga outcomes.
+// Stock is no longer decremented here — reservation is asynchronous,
+// so an order can be accepted (201, pending) and later cancelled if
+// inventory or payment fails. That is the eventual-consistency trade.
 package orderapi
 
 import (
@@ -18,7 +20,9 @@ import (
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/auth"
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/db"
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/domain"
+	"github.com/Balajii31/event-driven-ecommerce-oms/internal/events"
 	"github.com/Balajii31/event-driven-ecommerce-oms/internal/httpx"
+	"github.com/Balajii31/event-driven-ecommerce-oms/internal/ratelimit"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -27,9 +31,10 @@ import (
 // Register mounts order-service routes. All require authentication.
 func Register(r chi.Router, deps app.Deps) {
 	h := &handler{deps: deps}
+	limiter := ratelimit.New(deps.Config.RateLimitRPS, deps.Config.RateLimitBurst)
 	r.Group(func(r chi.Router) {
 		r.Use(auth.Middleware(deps.Config.JWTSecret))
-		r.Post("/orders", h.createOrder)
+		r.With(limiter.Middleware).Post("/orders", h.createOrder)
 		r.Get("/orders", h.listOrders)
 		r.Get("/orders/{id}", h.getOrder)
 		r.With(auth.RequireRole(auth.RoleAdmin)).
@@ -51,7 +56,7 @@ func (h *handler) createOrder(w http.ResponseWriter, r *http.Request) {
 
 	// Idempotency: clients MUST send Idempotency-Key (a UUID per checkout
 	// attempt). Retrying with the same key returns the original order
-	// instead of creating a duplicate / double-decrementing stock.
+	// instead of creating a duplicate order / duplicate event.
 	key := r.Header.Get("Idempotency-Key")
 	if err := domain.ValidateIdempotencyKey(key); err != nil {
 		httpx.Error(w, http.StatusBadRequest, err.Error())
@@ -104,26 +109,21 @@ func (h *handler) createOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate products + stock under row locks, snapshot prices.
-	// TODO(phase-2): replace direct product-table access with an
-	// order.created event + inventory-service reservation.
+	// Validate products exist and snapshot prices. Stock is NOT
+	// checked/decremented here anymore: inventory-service reserves
+	// asynchronously from order.created (insufficient stock then
+	// cancels the order via inventory.failed).
 	lines := make([]domain.LineItem, 0, len(productIDs))
 	products := make(map[uuid.UUID]db.Product, len(productIDs))
 	for _, id := range productIDs {
-		product, err := q.GetProductForUpdate(ctx, id)
+		product, err := q.GetProduct(ctx, id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			httpx.Error(w, http.StatusBadRequest,
 				fmt.Sprintf("product %s not found", id))
 			return
 		}
 		if err != nil {
-			h.fail(w, "lock product", err)
-			return
-		}
-		if product.Stock < merged[id] {
-			httpx.Error(w, http.StatusConflict, fmt.Sprintf(
-				"insufficient stock for %s: have %d, want %d",
-				product.Name, product.Stock, merged[id]))
+			h.fail(w, "get product", err)
 			return
 		}
 		products[id] = product
@@ -144,20 +144,37 @@ func (h *handler) createOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := make([]db.OrderItem, 0, len(productIDs))
+	eventItems := make([]events.OrderItem, 0, len(productIDs))
 	for _, id := range productIDs {
-		if n, err := q.DecrementStock(ctx, id, merged[id]); err != nil || n == 0 {
-			h.fail(w, "decrement stock", fmt.Errorf("rows=%d err=%w", n, err))
-			return
-		}
 		item, err := q.CreateOrderItem(ctx, order.ID, id, merged[id], products[id].PriceCents)
 		if err != nil {
 			h.fail(w, "create order item", err)
 			return
 		}
 		items = append(items, item)
+		eventItems = append(eventItems, events.OrderItem{
+			ProductID: id, Quantity: merged[id],
+			PriceCents: products[id].PriceCents,
+		})
 	}
 	if err := q.SaveIdempotencyKey(ctx, claims.UserID, key, order.ID); err != nil {
 		h.fail(w, "save idempotency key", err)
+		return
+	}
+	// Transactional outbox: order.created is written in the SAME
+	// transaction as the order. The relay publishes it to RabbitMQ;
+	// the event can neither be lost nor sent for a rolled-back order.
+	env, err := events.NewEnvelope(events.OrderCreated, order.ID,
+		events.OrderCreatedData{
+			OrderID: order.ID, UserID: claims.UserID,
+			TotalCents: total, Items: eventItems,
+		})
+	if err != nil {
+		h.fail(w, "build order.created event", err)
+		return
+	}
+	if err := events.InsertOutbox(ctx, tx, env); err != nil {
+		h.fail(w, "insert outbox event", err)
 		return
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -165,9 +182,8 @@ func (h *handler) createOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TODO(phase-2): publish order.created to RabbitMQ here
-	// (transactional outbox) for inventory/payment/notification.
-	h.deps.Logger.Info("order created", "order_id", order.ID, "total_cents", total)
+	h.deps.Logger.Info("order created (pending saga)",
+		"order_id", order.ID, "total_cents", total, "event_id", env.ID)
 	httpx.JSON(w, http.StatusCreated, db.OrderWithItems{Order: order, Items: items})
 }
 
